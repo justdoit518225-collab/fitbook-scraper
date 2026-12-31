@@ -27,5 +27,14 @@
   "telegram_collage_enabled": false,
   "scan_days_ahead": 60,
   "open_session_notify_enabled": true,
-  "open_session_watch_keywords": []
+  "open_session_watch_keywords": [],
+  "gobooking_enabled": true,
+  "gobooking_sheet_name": "PickPick訂場紀錄",
+  "gobooking_rooms": [
+    {
+      "label": "Pick Pick一個場地",
+      "owner": "pickpick",
+      "qrid": "860935102300419078"
+    }
+  ]
 }

@@ -2055,6 +2055,17 @@ def main() -> None:
             print(f"試算表暫時無法連線，本次掃描略過：{e}")
             return
 
+    gobooking_info = ""
+    if sheets_on and sh is not None and cfg.get("gobooking_enabled"):
+        try:
+            from scrape_gobooking import sync_gobooking_to_sheet
+
+            gobooking_info = sync_gobooking_to_sheet(
+                cfg, sh, http_session=session, now_local=now_local
+            )
+        except Exception as e:
+            gobooking_info = f"goBooking 同步失敗：{e}"
+
     days_ahead = _scan_days_ahead(cfg)
     try:
         all_raw_courses = _iter_template_courses(
@@ -2105,7 +2116,8 @@ def main() -> None:
         open_n_msg = (
             f"；{'；'.join(open_notify_parts)}" if open_notify_parts else ""
         )
-        print(f"快掃結束{open_msg}{open_n_msg}")
+        gb_msg = f"；{gobooking_info}" if gobooking_info else ""
+        print(f"快掃結束{open_msg}{open_n_msg}{gb_msg}")
         return
 
     if (
@@ -2121,7 +2133,8 @@ def main() -> None:
             open_n_msg = (
                 f"；{'；'.join(open_notify_parts)}" if open_notify_parts else ""
             )
-            print(f"快掃：{reason}，略過深度掃描{open_msg}{open_n_msg}")
+            gb_msg = f"；{gobooking_info}" if gobooking_info else ""
+            print(f"快掃：{reason}，略過深度掃描{open_msg}{open_n_msg}{gb_msg}")
             return
         print(f"快掃：{reason}，啟動深度掃描")
 
@@ -2297,7 +2310,8 @@ def main() -> None:
     all_notifies = notify_parts + open_notify_parts
     notify_info = f"；{'；'.join(all_notifies)}" if all_notifies else ""
     open_msg = f"；{open_info}" if open_info else ""
-    print(f"寫入: {path_msg}，目前筆數: {len(df)}；{info}{open_msg}{notify_info}")
+    gb_msg = f"；{gobooking_info}" if gobooking_info else ""
+    print(f"寫入: {path_msg}，目前筆數: {len(df)}；{info}{open_msg}{gb_msg}{notify_info}")
 
 
 if __name__ == "__main__":
