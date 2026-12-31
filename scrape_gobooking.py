@@ -379,7 +379,7 @@ def _format_gobooking_sheet(sh: Any, ws: Any, num_rows: int) -> None:
                 }
             }
         )
-        # 時數(col 8 / I) 數字格式（避免殘留舊欄位的貨幣格式）
+        # 時數(col 8 / I) 整數數字格式（避免殘留舊欄位的貨幣格式）
         reqs.append(
             {
                 "repeatCell": {
@@ -394,9 +394,32 @@ def _format_gobooking_sheet(sh: Any, ws: Any, num_rows: int) -> None:
                         "userEnteredFormat": {
                             "numberFormat": {
                                 "type": "NUMBER",
-                                "pattern": "0.0",
+                                "pattern": "0",
                             },
                             "horizontalAlignment": "RIGHT",
+                        }
+                    },
+                    "fields": "userEnteredFormat(numberFormat,horizontalAlignment)",
+                }
+            }
+        )
+        # 預約項目(col 9 / J) 純文字靠左（清除舊欄位的貨幣/粗體殘留）
+        reqs.append(
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": 1,
+                        "endRowIndex": num_rows,
+                        "startColumnIndex": 9,
+                        "endColumnIndex": 10,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "numberFormat": {
+                                "type": "TEXT",
+                            },
+                            "horizontalAlignment": "LEFT",
                         }
                     },
                     "fields": "userEnteredFormat(numberFormat,horizontalAlignment)",
