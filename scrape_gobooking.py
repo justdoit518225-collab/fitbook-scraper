@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 GOBOOKING_SHEET_DEFAULT = "PickPick訂場紀錄"
+GOBOOKING_PIVOT_SHEET_DEFAULT = "PickPick每日樞紐"
 GOBOOKING_COLUMNS = [
     "場地",
     "日期",
@@ -619,6 +620,7 @@ def sync_gobooking_to_sheet(
         )
     )
     _gspread_call_with_retry(lambda: _format_gobooking_sheet(sh, ws, len(out_rows)))
+    ensure_gobooking_pivot_sheet(cfg, sh, ws, force=False)
 
     parts: list[str] = []
     if added_n:
@@ -633,6 +635,179 @@ def sync_gobooking_to_sheet(
     return f"goBooking 寫入「{sheet_name}」（{detail}，總計 {len(sorted_recs)} 筆）"
 
 
+def ensure_gobooking_pivot_sheet(
+    cfg: dict[str, Any],
+    sh: Any,
+    source_ws: Any,
+    *,
+    force: bool = False,
+) -> str:
+    """確保第 5 個工作表存在原生樞紐分析表（每日預約時數、每日營收）。"""
+    from google_sheets_export import _ensure_worksheet, _gspread_call_with_retry
+
+    pivot_name = (
+        cfg.get("gobooking_pivot_sheet_name") or GOBOOKING_PIVOT_SHEET_DEFAULT
+    ).strip()
+    pws = _ensure_worksheet(sh, pivot_name, rows=1000, cols=10)
+
+    if not force:
+        existing = _gspread_call_with_retry(lambda: pws.get_all_values())
+        if existing and any(str(c).strip() for c in existing[0]):
+            return f"樞紐分頁「{pivot_name}」已存在"
+
+    pivot_sheet_id = pws.id
+    source_sheet_id = source_ws.id
+    widths = [110, 60, 75, 125, 130]
+
+    reqs: list[dict[str, Any]] = [
+        {
+            "updateCells": {
+                "rows": [
+                    {
+                        "values": [
+                            {
+                                "pivotTable": {
+                                    "source": {
+                                        "sheetId": source_sheet_id,
+                                        "startRowIndex": 0,
+                                        "startColumnIndex": 0,
+                                        "endColumnIndex": len(GOBOOKING_COLUMNS),
+                                    },
+                                    "rows": [
+                                        {
+                                            "sourceColumnOffset": 1,  # 日期
+                                            "showTotals": False,
+                                            "sortOrder": "ASCENDING",
+                                        },
+                                        {
+                                            "sourceColumnOffset": 2,  # 星期
+                                            "showTotals": False,
+                                            "sortOrder": "ASCENDING",
+                                        },
+                                        {
+                                            "sourceColumnOffset": 3,  # 平假日
+                                            "showTotals": False,
+                                            "sortOrder": "ASCENDING",
+                                        },
+                                    ],
+                                    "criteria": {
+                                        "10": {
+                                            "visibleValues": ["已預約", "已結束"],
+                                        },
+                                    },
+                                    "values": [
+                                        {
+                                            "sourceColumnOffset": 6,  # 時數
+                                            "summarizeFunction": "SUM",
+                                            "name": "每日預約時數",
+                                        },
+                                        {
+                                            "sourceColumnOffset": 8,  # 預估金額
+                                            "summarizeFunction": "SUM",
+                                            "name": "每日營收",
+                                        },
+                                    ],
+                                    "valueLayout": "HORIZONTAL",
+                                }
+                            }
+                        ]
+                    }
+                ],
+                "start": {
+                    "sheetId": pivot_sheet_id,
+                    "rowIndex": 0,
+                    "columnIndex": 0,
+                },
+                "fields": "pivotTable",
+            }
+        },
+        {
+            "updateSheetProperties": {
+                "properties": {
+                    "sheetId": pivot_sheet_id,
+                    "gridProperties": {"frozenRowCount": 1},
+                },
+                "fields": "gridProperties.frozenRowCount",
+            }
+        },
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": pivot_sheet_id,
+                    "startRowIndex": 0,
+                    "endRowIndex": 1000,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": 5,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "textFormat": {
+                            "fontFamily": "Microsoft JhengHei",
+                            "fontSize": 10,
+                        },
+                        "verticalAlignment": "MIDDLE",
+                    }
+                },
+                "fields": "userEnteredFormat(textFormat,verticalAlignment)",
+            }
+        },
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": pivot_sheet_id,
+                    "startRowIndex": 1,
+                    "endRowIndex": 1000,
+                    "startColumnIndex": 3,
+                    "endColumnIndex": 4,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "numberFormat": {"type": "NUMBER", "pattern": "0.0"},
+                        "horizontalAlignment": "RIGHT",
+                    }
+                },
+                "fields": "userEnteredFormat(numberFormat,horizontalAlignment)",
+            }
+        },
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": pivot_sheet_id,
+                    "startRowIndex": 1,
+                    "endRowIndex": 1000,
+                    "startColumnIndex": 4,
+                    "endColumnIndex": 5,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "numberFormat": {"type": "CURRENCY", "pattern": "$#,##0"},
+                        "horizontalAlignment": "RIGHT",
+                    }
+                },
+                "fields": "userEnteredFormat(numberFormat,horizontalAlignment)",
+            }
+        },
+    ]
+    for idx, px in enumerate(widths):
+        reqs.append(
+            {
+                "updateDimensionProperties": {
+                    "range": {
+                        "sheetId": pivot_sheet_id,
+                        "dimension": "COLUMNS",
+                        "startIndex": idx,
+                        "endIndex": idx + 1,
+                    },
+                    "properties": {"pixelSize": px},
+                    "fields": "pixelSize",
+                }
+            }
+        )
+
+    _gspread_call_with_retry(lambda: sh.batch_update({"requests": reqs}))
+    return f"已建立樞紐分頁「{pivot_name}」"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="goBooking 球場預約時段記錄")
     parser.add_argument(
@@ -640,9 +815,18 @@ def main() -> None:
         action="store_true",
         help="即使無異動也強制重寫試算表與格式",
     )
+    parser.add_argument(
+        "--rebuild-pivot",
+        action="store_true",
+        help="重建第 5 個工作表的樞紐分析表",
+    )
     args = parser.parse_args()
 
-    from google_sheets_export import google_sheets_enabled, open_spreadsheet
+    from google_sheets_export import (
+        _ensure_worksheet,
+        google_sheets_enabled,
+        open_spreadsheet,
+    )
     from scrape_fitbook import load_config
 
     cfg = load_config()
@@ -653,6 +837,11 @@ def main() -> None:
     sh = open_spreadsheet(cfg)
     msg = sync_gobooking_to_sheet(cfg, sh, force_write=args.force)
     print(msg or "goBooking 未啟用或無設定場地。")
+
+    sheet_name = (cfg.get("gobooking_sheet_name") or GOBOOKING_SHEET_DEFAULT).strip()
+    src_ws = _ensure_worksheet(sh, sheet_name, rows=2000, cols=len(GOBOOKING_COLUMNS))
+    pmsg = ensure_gobooking_pivot_sheet(cfg, sh, src_ws, force=args.rebuild_pivot)
+    print(pmsg)
 
 
 if __name__ == "__main__":
