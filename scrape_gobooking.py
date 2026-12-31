@@ -962,7 +962,7 @@ def ensure_gobooking_pivot_sheet(
                 },
                 "cell": {
                     "userEnteredFormat": {
-                        "numberFormat": {"type": "NUMBER", "pattern": '0.0" 小時"'},
+                        "numberFormat": {"type": "NUMBER", "pattern": '0" 小時"'},
                     }
                 },
                 "fields": "userEnteredFormat.numberFormat",
@@ -1063,7 +1063,7 @@ def ensure_gobooking_pivot_sheet(
                     },
                     "cell": {
                         "userEnteredFormat": {
-                            "numberFormat": {"type": "NUMBER", "pattern": "0.0"},
+                            "numberFormat": {"type": "NUMBER", "pattern": "0"},
                             "horizontalAlignment": "RIGHT",
                         }
                     },
