@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 GOBOOKING_SHEET_DEFAULT = "PickPick訂場紀錄"
-GOBOOKING_PIVOT_SHEET_DEFAULT = "PickPick每日樞紐"
+GOBOOKING_PIVOT_SHEET_DEFAULT = "PickPick樞紐分析表"
 GOBOOKING_COLUMNS = [
     "場地",
     "日期",
