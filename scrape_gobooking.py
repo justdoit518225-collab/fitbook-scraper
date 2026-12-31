@@ -64,6 +64,15 @@ RATES_SEASON_WEEKDAY = [
 RATES_SEASON_HOLIDAY = [
     (0, 24 * 60, 1190),      # 06:00 - 24:00: $1,190/hr
 ]
+# 發球機-自主練習區
+RATES_BALLMACHINE_WEEKDAY = [
+    (0, 18 * 60, 350),       # 00:00 - 02:00 / 06:00 - 18:00: $350/hr
+    (18 * 60, 24 * 60, 450), # 18:00 - 24:00: $450/hr
+]
+RATES_BALLMACHINE_WEEKEND = [
+    (0, 6 * 60, 350),        # 00:00 - 02:00: $350/hr
+    (6 * 60, 24 * 60, 450),  # 06:00 - 24:00: $450/hr
+]
 
 
 def _tz_from_cfg(cfg: dict[str, Any]) -> ZoneInfo:
@@ -171,15 +180,20 @@ def fetch_gobooking_holidays(
         return set()
 
 
-def _is_holiday(date_str: str, holidays: set[str]) -> bool:
+def _is_weekend_only(date_str: str) -> bool:
     d_norm = _norm_date(date_str)
-    if d_norm in holidays:
-        return True
     try:
         dt = datetime.strptime(d_norm, "%Y/%m/%d")
         return dt.weekday() >= 5  # 週六(5)、週日(6)
     except ValueError:
         return False
+
+
+def _is_holiday(date_str: str, holidays: set[str]) -> bool:
+    d_norm = _norm_date(date_str)
+    if d_norm in holidays:
+        return True
+    return _is_weekend_only(d_norm)
 
 
 def calculate_slot_price(
@@ -189,6 +203,7 @@ def calculate_slot_price(
     booking_name: str,
     status: str,
     holidays: set[str],
+    room_label: str = "",
 ) -> tuple[str, int]:
     """回傳 (平假日標籤, 預估金額)。若狀態為已取消則金額為 0。"""
     is_hol = _is_holiday(date_str, holidays)
@@ -203,9 +218,18 @@ def calculate_slot_price(
     if em <= sm:
         em += 24 * 60
 
-    is_season = "季繳" in (booking_name or "")
+    is_ballmachine = "發球機" in (room_label or "") or "發球機" in (booking_name or "")
+    is_season = (not is_ballmachine) and ("季繳" in (booking_name or ""))
+
+    def _use_holiday_rate(d_str: str) -> bool:
+        if is_ballmachine:
+            # goBooking 發球機 holiday=0，僅週六日計假日費率
+            return _is_weekend_only(d_str)
+        return _is_holiday(d_str, holidays)
 
     def _rates_for(hol: bool) -> list[tuple[int, int, int]]:
+        if is_ballmachine:
+            return RATES_BALLMACHINE_WEEKEND if hol else RATES_BALLMACHINE_WEEKDAY
         if is_season:
             return RATES_SEASON_HOLIDAY if hol else RATES_SEASON_WEEKDAY
         return RATES_STANDARD_HOLIDAY if hol else RATES_STANDARD_WEEKDAY
@@ -218,15 +242,16 @@ def calculate_slot_price(
         ).strftime("%Y/%m/%d")
     except ValueError:
         pass
-    is_next_hol = _is_holiday(next_date_str, holidays)
+    is_curr_rate_hol = _use_holiday_rate(date_str)
+    is_next_rate_hol = _use_holiday_rate(next_date_str)
 
     total = 0.0
     # 拆成當天 [sm, min(em, 1440)) 與隔天 [0, em - 1440)
     segments: list[tuple[int, int, bool]] = []
     if sm < 24 * 60:
-        segments.append((sm, min(em, 24 * 60), is_hol))
+        segments.append((sm, min(em, 24 * 60), is_curr_rate_hol))
     if em > 24 * 60:
-        segments.append((0, em - 24 * 60, is_next_hol))
+        segments.append((0, em - 24 * 60, is_next_rate_hol))
 
     for seg_s, seg_e, seg_hol in segments:
         for r_start, r_end, rate in _rates_for(seg_hol):
@@ -464,7 +489,7 @@ def sync_gobooking_to_sheet(
             bname = str(rec.get("預約項目", "")).strip()
             status = str(rec.get("狀態", "")).strip() or "已預約"
             day_type, price = calculate_slot_price(
-                d_norm, s_norm, e_norm, bname, status, holidays
+                d_norm, s_norm, e_norm, bname, status, holidays, room_label=label
             )
             key = (label, d_norm, s_norm, e_norm)
             records[key] = {
@@ -510,7 +535,7 @@ def sync_gobooking_to_sheet(
 
             _, _, wk, hrs = _parse_slot_datetimes(d_norm, s_norm, e_norm, tz)
             day_type, price = calculate_slot_price(
-                d_norm, s_norm, e_norm, name, "已預約", holidays
+                d_norm, s_norm, e_norm, name, "已預約", holidays, room_label=label
             )
             key = (label, d_norm, s_norm, e_norm)
             live_keys_all.add(key)
@@ -657,7 +682,8 @@ def ensure_gobooking_pivot_sheet(
 
     pivot_sheet_id = pws.id
     source_sheet_id = source_ws.id
-    widths = [110, 60, 75, 125, 130]
+    # A:日期, B:星期, C:平假日, D-E:場地1(時數/營收), F-G:場地2(時數/營收), H-I:總計(時數/營收)
+    widths = [110, 55, 65, 110, 115, 110, 115, 110, 120]
 
     reqs: list[dict[str, Any]] = [
         {
@@ -690,6 +716,13 @@ def ensure_gobooking_pivot_sheet(
                                             "sortOrder": "ASCENDING",
                                         },
                                     ],
+                                    "columns": [
+                                        {
+                                            "sourceColumnOffset": 0,  # 場地
+                                            "showTotals": True,
+                                            "sortOrder": "ASCENDING",
+                                        },
+                                    ],
                                     "criteria": {
                                         "10": {
                                             "visibleValues": ["已預約", "已結束"],
@@ -699,12 +732,12 @@ def ensure_gobooking_pivot_sheet(
                                         {
                                             "sourceColumnOffset": 6,  # 時數
                                             "summarizeFunction": "SUM",
-                                            "name": "每日預約時數",
+                                            "name": "預約時數",
                                         },
                                         {
                                             "sourceColumnOffset": 8,  # 預估金額
                                             "summarizeFunction": "SUM",
-                                            "name": "每日營收",
+                                            "name": "營收",
                                         },
                                     ],
                                     "valueLayout": "HORIZONTAL",
@@ -725,7 +758,7 @@ def ensure_gobooking_pivot_sheet(
             "updateSheetProperties": {
                 "properties": {
                     "sheetId": pivot_sheet_id,
-                    "gridProperties": {"frozenRowCount": 1},
+                    "gridProperties": {"frozenRowCount": 3},
                 },
                 "fields": "gridProperties.frozenRowCount",
             }
@@ -737,7 +770,7 @@ def ensure_gobooking_pivot_sheet(
                     "startRowIndex": 0,
                     "endRowIndex": 1000,
                     "startColumnIndex": 0,
-                    "endColumnIndex": 5,
+                    "endColumnIndex": 9,
                 },
                 "cell": {
                     "userEnteredFormat": {
@@ -751,43 +784,50 @@ def ensure_gobooking_pivot_sheet(
                 "fields": "userEnteredFormat(textFormat,verticalAlignment)",
             }
         },
-        {
-            "repeatCell": {
-                "range": {
-                    "sheetId": pivot_sheet_id,
-                    "startRowIndex": 1,
-                    "endRowIndex": 1000,
-                    "startColumnIndex": 3,
-                    "endColumnIndex": 4,
-                },
-                "cell": {
-                    "userEnteredFormat": {
-                        "numberFormat": {"type": "NUMBER", "pattern": "0.0"},
-                        "horizontalAlignment": "RIGHT",
-                    }
-                },
-                "fields": "userEnteredFormat(numberFormat,horizontalAlignment)",
-            }
-        },
-        {
-            "repeatCell": {
-                "range": {
-                    "sheetId": pivot_sheet_id,
-                    "startRowIndex": 1,
-                    "endRowIndex": 1000,
-                    "startColumnIndex": 4,
-                    "endColumnIndex": 5,
-                },
-                "cell": {
-                    "userEnteredFormat": {
-                        "numberFormat": {"type": "CURRENCY", "pattern": "$#,##0"},
-                        "horizontalAlignment": "RIGHT",
-                    }
-                },
-                "fields": "userEnteredFormat(numberFormat,horizontalAlignment)",
-            }
-        },
     ]
+    # 偶數值欄(D=3, F=5, H=7)為時數，奇數值欄(E=4, G=6, I=8)為營收
+    for hr_col in (3, 5, 7):
+        reqs.append(
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": pivot_sheet_id,
+                        "startRowIndex": 2,
+                        "endRowIndex": 1000,
+                        "startColumnIndex": hr_col,
+                        "endColumnIndex": hr_col + 1,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "numberFormat": {"type": "NUMBER", "pattern": "0.0"},
+                            "horizontalAlignment": "RIGHT",
+                        }
+                    },
+                    "fields": "userEnteredFormat(numberFormat,horizontalAlignment)",
+                }
+            }
+        )
+    for rev_col in (4, 6, 8):
+        reqs.append(
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": pivot_sheet_id,
+                        "startRowIndex": 2,
+                        "endRowIndex": 1000,
+                        "startColumnIndex": rev_col,
+                        "endColumnIndex": rev_col + 1,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "numberFormat": {"type": "CURRENCY", "pattern": "$#,##0"},
+                            "horizontalAlignment": "RIGHT",
+                        }
+                    },
+                    "fields": "userEnteredFormat(numberFormat,horizontalAlignment)",
+                }
+            }
+        )
     for idx, px in enumerate(widths):
         reqs.append(
             {
