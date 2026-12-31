@@ -30,6 +30,8 @@ GOBOOKING_PIVOT_SHEET_DEFAULT = "PickPick每日樞紐"
 GOBOOKING_COLUMNS = [
     "場地",
     "日期",
+    "月份",
+    "週別",
     "星期",
     "平假日",
     "開始時間",
@@ -152,6 +154,20 @@ def _format_hours(hours: float | None) -> str | int | float:
     if float(hours).is_integer():
         return int(hours)
     return hours
+
+
+def _month_and_week_labels(date_str: str) -> tuple[str, str]:
+    """依日期回傳 (月份 YYYY/MM, 週別 YYYY/MM/DD~MM/DD 週一至週日)。"""
+    d_norm = _norm_date(date_str)
+    try:
+        dt = datetime.strptime(d_norm, "%Y/%m/%d")
+    except ValueError:
+        return "", ""
+    month_label = dt.strftime("%Y/%m")
+    monday = dt - timedelta(days=dt.weekday())
+    sunday = monday + timedelta(days=6)
+    week_label = f"{monday.strftime('%Y/%m/%d')}~{sunday.strftime('%m/%d')}"
+    return month_label, week_label
 
 
 def fetch_gobooking_holidays(
@@ -295,8 +311,8 @@ def _format_gobooking_sheet(sh: Any, ws: Any, num_rows: int) -> None:
     """套用與其他分頁一致的標題樣式、凍結首列、金額格式與欄寬。"""
     sheet_id = ws.id
     num_cols = len(GOBOOKING_COLUMNS)
-    # 場地, 日期, 星期, 平假日, 開始時間, 結束時間, 時數, 預約項目, 預估金額, 當日總進帳, 狀態, 首次記錄時間, 最後確認時間
-    widths = [165, 100, 50, 65, 80, 80, 55, 260, 95, 110, 80, 155, 155]
+    # 場地, 日期, 月份, 週別, 星期, 平假日, 開始時間, 結束時間, 時數, 預約項目, 預估金額, 當日總進帳, 狀態, 首次記錄時間, 最後確認時間
+    widths = [165, 100, 80, 135, 50, 65, 80, 80, 55, 250, 95, 110, 80, 155, 155]
     reqs: list[dict[str, Any]] = [
         {
             "updateSheetProperties": {
@@ -363,7 +379,7 @@ def _format_gobooking_sheet(sh: Any, ws: Any, num_rows: int) -> None:
                 }
             }
         )
-        # 預估金額(col 8) 與 當日總進帳(col 9) 貨幣格式
+        # 預估金額(col 10 / K) 與 當日總進帳(col 11 / L) 貨幣格式
         reqs.append(
             {
                 "repeatCell": {
@@ -371,8 +387,8 @@ def _format_gobooking_sheet(sh: Any, ws: Any, num_rows: int) -> None:
                         "sheetId": sheet_id,
                         "startRowIndex": 1,
                         "endRowIndex": num_rows,
-                        "startColumnIndex": 8,
-                        "endColumnIndex": 10,
+                        "startColumnIndex": 10,
+                        "endColumnIndex": 12,
                     },
                     "cell": {
                         "userEnteredFormat": {
@@ -387,7 +403,7 @@ def _format_gobooking_sheet(sh: Any, ws: Any, num_rows: int) -> None:
                 }
             }
         )
-        # 當日總進帳(col 9) 加粗方便閱讀
+        # 當日總進帳(col 11 / L) 加粗方便閱讀
         reqs.append(
             {
                 "repeatCell": {
@@ -395,8 +411,8 @@ def _format_gobooking_sheet(sh: Any, ws: Any, num_rows: int) -> None:
                         "sheetId": sheet_id,
                         "startRowIndex": 1,
                         "endRowIndex": num_rows,
-                        "startColumnIndex": 9,
-                        "endColumnIndex": 10,
+                        "startColumnIndex": 11,
+                        "endColumnIndex": 12,
                     },
                     "cell": {
                         "userEnteredFormat": {
@@ -609,12 +625,15 @@ def sync_gobooking_to_sheet(
 
     out_rows: list[list[Any]] = [list(GOBOOKING_COLUMNS)]
     for idx, r in enumerate(sorted_recs, start=2):
-        # 當日總進帳：在每個日期的第一列以 SUMIFS 動態加總該日預估金額（已取消之金額為 0）
-        daily_formula = f'=IF(B{idx}=B{idx - 1},"",SUMIFS($I$2:$I,$B$2:$B,B{idx}))'
+        month_label, week_label = _month_and_week_labels(r.get("日期", ""))
+        # 當日總進帳：在每個日期的第一列以 SUMIFS 動態加總該日預估金額（K欄；已取消之金額為 0）
+        daily_formula = f'=IF(B{idx}=B{idx - 1},"",SUMIFS($K$2:$K,$B$2:$B,B{idx}))'
         out_rows.append(
             [
                 r.get("場地", ""),
                 r.get("日期", ""),
+                month_label,
+                week_label,
                 r.get("星期", ""),
                 r.get("平假日", ""),
                 r.get("開始時間", ""),
@@ -667,7 +686,7 @@ def ensure_gobooking_pivot_sheet(
     *,
     force: bool = False,
 ) -> str:
-    """確保第 5 個工作表存在原生樞紐分析表（每日預約時數、每日營收）。"""
+    """確保第 5 個工作表存在可切換「日 / 週 / 月」維度的營運樞紐總表。"""
     from google_sheets_export import _ensure_worksheet, _gspread_call_with_retry
 
     pivot_name = (
@@ -677,83 +696,131 @@ def ensure_gobooking_pivot_sheet(
 
     if not force:
         existing = _gspread_call_with_retry(lambda: pws.get_all_values())
-        if existing and any(str(c).strip() for c in existing[0]):
+        if (
+            existing
+            and len(existing[0]) >= 2
+            and str(existing[0][0]).strip() == "檢視維度"
+        ):
             return f"樞紐分頁「{pivot_name}」已存在"
 
     pivot_sheet_id = pws.id
-    source_sheet_id = source_ws.id
-    # A:日期, B:星期, C:平假日, D-E:場地1(時數/營收), F-G:場地2(時數/營收), H-I:總計(時數/營收)
-    widths = [110, 55, 65, 110, 115, 110, 115, 110, 120]
+    src = f"'{source_ws.title}'"
 
-    reqs: list[dict[str, Any]] = [
-        {
-            "updateCells": {
-                "rows": [
+    # 先清除舊的樞紐分析表與儲存格內容/格式
+    _gspread_call_with_retry(
+        lambda: sh.batch_update(
+            {
+                "requests": [
                     {
-                        "values": [
-                            {
-                                "pivotTable": {
-                                    "source": {
-                                        "sheetId": source_sheet_id,
-                                        "startRowIndex": 0,
-                                        "startColumnIndex": 0,
-                                        "endColumnIndex": len(GOBOOKING_COLUMNS),
-                                    },
-                                    "rows": [
-                                        {
-                                            "sourceColumnOffset": 1,  # 日期
-                                            "showTotals": False,
-                                            "sortOrder": "ASCENDING",
-                                        },
-                                        {
-                                            "sourceColumnOffset": 2,  # 星期
-                                            "showTotals": False,
-                                            "sortOrder": "ASCENDING",
-                                        },
-                                        {
-                                            "sourceColumnOffset": 3,  # 平假日
-                                            "showTotals": False,
-                                            "sortOrder": "ASCENDING",
-                                        },
-                                    ],
-                                    "columns": [
-                                        {
-                                            "sourceColumnOffset": 0,  # 場地
-                                            "showTotals": True,
-                                            "sortOrder": "ASCENDING",
-                                        },
-                                    ],
-                                    "criteria": {
-                                        "10": {
-                                            "visibleValues": ["已預約", "已結束"],
-                                        },
-                                    },
-                                    "values": [
-                                        {
-                                            "sourceColumnOffset": 6,  # 時數
-                                            "summarizeFunction": "SUM",
-                                            "name": "預約時數",
-                                        },
-                                        {
-                                            "sourceColumnOffset": 8,  # 預估金額
-                                            "summarizeFunction": "SUM",
-                                            "name": "營收",
-                                        },
-                                    ],
-                                    "valueLayout": "HORIZONTAL",
-                                }
-                            }
-                        ]
+                        "updateCells": {
+                            "range": {
+                                "sheetId": pivot_sheet_id,
+                                "startRowIndex": 0,
+                                "endRowIndex": pws.row_count,
+                                "startColumnIndex": 0,
+                                "endColumnIndex": pws.col_count,
+                            },
+                            "fields": "userEnteredValue,userEnteredFormat,pivotTable,dataValidation",
+                        }
                     }
-                ],
-                "start": {
+                ]
+            }
+        )
+    )
+
+    def _dim_sumifs(sum_col: str, room_name: str) -> str:
+        return (
+            f'=IF($B$1="月",'
+            f'MAP(FILTER($A$4:$A,$A$4:$A<>""),LAMBDA(k,SUMIFS({src}!${sum_col}$2:${sum_col},{src}!$C$2:$C,k,{src}!$A$2:$A,"{room_name}",{src}!$M$2:$M,"<>已取消"))),'
+            f'IF($B$1="週",'
+            f'MAP(FILTER($A$4:$A,$A$4:$A<>""),LAMBDA(k,SUMIFS({src}!${sum_col}$2:${sum_col},{src}!$D$2:$D,k,{src}!$A$2:$A,"{room_name}",{src}!$M$2:$M,"<>已取消"))),'
+            f'MAP(FILTER($A$4:$A,$A$4:$A<>""),LAMBDA(k,SUMIFS({src}!${sum_col}$2:${sum_col},{src}!$B$2:$B,k,{src}!$A$2:$A,"{room_name}",{src}!$M$2:$M,"<>已取消")))))'
+        )
+
+    dim_keys_formula = (
+        f'=IF($B$1="月",'
+        f'SORT(UNIQUE(FILTER({src}!$C$2:$C,{src}!$C$2:$C<>"",{src}!$M$2:$M<>"已取消"))),'
+        f'IF($B$1="週",'
+        f'SORT(UNIQUE(FILTER({src}!$D$2:$D,{src}!$D$2:$D<>"",{src}!$M$2:$M<>"已取消"))),'
+        f'SORT(UNIQUE(FILTER({src}!$B$2:$B,{src}!$B$2:$B<>"",{src}!$M$2:$M<>"已取消")))))'
+    )
+    count_formula = (
+        f'=IF($B$1="月",'
+        f'MAP(FILTER($A$4:$A,$A$4:$A<>""),LAMBDA(k,COUNTIFS({src}!$C$2:$C,k,{src}!$M$2:$M,"<>已取消"))),'
+        f'IF($B$1="週",'
+        f'MAP(FILTER($A$4:$A,$A$4:$A<>""),LAMBDA(k,COUNTIFS({src}!$D$2:$D,k,{src}!$M$2:$M,"<>已取消"))),'
+        f'MAP(FILTER($A$4:$A,$A$4:$A<>""),LAMBDA(k,COUNTIFS({src}!$B$2:$B,k,{src}!$M$2:$M,"<>已取消")))))'
+    )
+
+    rows_data = [
+        [
+            "檢視維度",
+            "日",
+            "",
+            "期間總時數",
+            "=SUM(F4:F)",
+            "期間總營收",
+            "=SUM(G4:G)",
+            '=SUM(H4:H)&" 筆"',
+        ],
+        ["", "", "", "", "", "", "", ""],
+        [
+            '=IF($B$1="月","月份",IF($B$1="週","週別 (週一~週日)","日期"))',
+            "發球機時數",
+            "發球機營收",
+            "球場時數",
+            "球場營收",
+            "合計時數",
+            "合計營收",
+            "預約筆數",
+        ],
+        [
+            dim_keys_formula,
+            _dim_sumifs("I", "發球機-自主練習區"),
+            _dim_sumifs("K", "發球機-自主練習區"),
+            _dim_sumifs("I", "Pick Pick一個場地"),
+            _dim_sumifs("K", "Pick Pick一個場地"),
+            '=ARRAYFORMULA(IF($A$4:$A="","",$B$4:$B+$D$4:$D))',
+            '=ARRAYFORMULA(IF($A$4:$A="","",$C$4:$C+$E$4:$E))',
+            count_formula,
+        ],
+    ]
+
+    _gspread_call_with_retry(
+        lambda: pws.update(
+            values=rows_data,
+            range_name="A1:H4",
+            value_input_option="USER_ENTERED",
+        )
+    )
+
+    widths = [155, 100, 110, 100, 115, 105, 120, 90]
+    reqs: list[dict[str, Any]] = [
+        # B1 下拉選單：日 / 週 / 月
+        {
+            "setDataValidation": {
+                "range": {
                     "sheetId": pivot_sheet_id,
-                    "rowIndex": 0,
-                    "columnIndex": 0,
+                    "startRowIndex": 0,
+                    "endRowIndex": 1,
+                    "startColumnIndex": 1,
+                    "endColumnIndex": 2,
                 },
-                "fields": "pivotTable",
+                "rule": {
+                    "condition": {
+                        "type": "ONE_OF_LIST",
+                        "values": [
+                            {"userEnteredValue": "日"},
+                            {"userEnteredValue": "週"},
+                            {"userEnteredValue": "月"},
+                        ],
+                    },
+                    "showCustomUi": True,
+                    "strict": True,
+                },
             }
         },
+        # 凍結前 3 列（控制列 + 空白列 + 標題列）
         {
             "updateSheetProperties": {
                 "properties": {
@@ -763,14 +830,15 @@ def ensure_gobooking_pivot_sheet(
                 "fields": "gridProperties.frozenRowCount",
             }
         },
+        # 全表字型
         {
             "repeatCell": {
                 "range": {
                     "sheetId": pivot_sheet_id,
                     "startRowIndex": 0,
-                    "endRowIndex": 1000,
+                    "endRowIndex": 500,
                     "startColumnIndex": 0,
-                    "endColumnIndex": 9,
+                    "endColumnIndex": 8,
                 },
                 "cell": {
                     "userEnteredFormat": {
@@ -784,16 +852,165 @@ def ensure_gobooking_pivot_sheet(
                 "fields": "userEnteredFormat(textFormat,verticalAlignment)",
             }
         },
+        # Row 1 控制列底色與加粗
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": pivot_sheet_id,
+                    "startRowIndex": 0,
+                    "endRowIndex": 1,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": 8,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "backgroundColor": {
+                            "red": 0.949,
+                            "green": 0.957,
+                            "blue": 0.973,
+                        },
+                        "textFormat": {
+                            "fontFamily": "Microsoft JhengHei",
+                            "fontSize": 11,
+                            "bold": True,
+                        },
+                        "horizontalAlignment": "CENTER",
+                    }
+                },
+                "fields": "userEnteredFormat(backgroundColor,textFormat,horizontalAlignment)",
+            }
+        },
+        # B1 下拉切換格醒目淡黃底色
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": pivot_sheet_id,
+                    "startRowIndex": 0,
+                    "endRowIndex": 1,
+                    "startColumnIndex": 1,
+                    "endColumnIndex": 2,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "backgroundColor": {
+                            "red": 1.0,
+                            "green": 0.949,
+                            "blue": 0.8,
+                        },
+                        "horizontalAlignment": "CENTER",
+                    }
+                },
+                "fields": "userEnteredFormat(backgroundColor,horizontalAlignment)",
+            }
+        },
+        # E1 (期間總時數) 與 G1 (期間總營收) 數值格式
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": pivot_sheet_id,
+                    "startRowIndex": 0,
+                    "endRowIndex": 1,
+                    "startColumnIndex": 4,
+                    "endColumnIndex": 5,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "numberFormat": {"type": "NUMBER", "pattern": '0.0" 小時"'},
+                    }
+                },
+                "fields": "userEnteredFormat.numberFormat",
+            }
+        },
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": pivot_sheet_id,
+                    "startRowIndex": 0,
+                    "endRowIndex": 1,
+                    "startColumnIndex": 6,
+                    "endColumnIndex": 7,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "numberFormat": {"type": "CURRENCY", "pattern": "$#,##0"},
+                    }
+                },
+                "fields": "userEnteredFormat.numberFormat",
+            }
+        },
+        # Row 2 間隔列高縮小
+        {
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": pivot_sheet_id,
+                    "dimension": "ROWS",
+                    "startIndex": 1,
+                    "endIndex": 2,
+                },
+                "properties": {"pixelSize": 10},
+                "fields": "pixelSize",
+            }
+        },
+        # Row 3 表格標題列
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": pivot_sheet_id,
+                    "startRowIndex": 2,
+                    "endRowIndex": 3,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": 8,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "backgroundColor": {
+                            "red": 0.851,
+                            "green": 0.882,
+                            "blue": 0.949,
+                        },
+                        "textFormat": {
+                            "fontFamily": "Microsoft JhengHei",
+                            "fontSize": 10,
+                            "bold": True,
+                        },
+                        "horizontalAlignment": "CENTER",
+                    }
+                },
+                "fields": "userEnteredFormat(backgroundColor,textFormat,horizontalAlignment)",
+            }
+        },
+        # 合計時數(F) 與 合計營收(G) 加粗
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": pivot_sheet_id,
+                    "startRowIndex": 3,
+                    "endRowIndex": 500,
+                    "startColumnIndex": 5,
+                    "endColumnIndex": 7,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "textFormat": {
+                            "fontFamily": "Microsoft JhengHei",
+                            "fontSize": 10,
+                            "bold": True,
+                        },
+                    }
+                },
+                "fields": "userEnteredFormat.textFormat",
+            }
+        },
     ]
-    # 偶數值欄(D=3, F=5, H=7)為時數，奇數值欄(E=4, G=6, I=8)為營收
-    for hr_col in (3, 5, 7):
+    # 時數欄 (B=1, D=3, F=5)
+    for hr_col in (1, 3, 5):
         reqs.append(
             {
                 "repeatCell": {
                     "range": {
                         "sheetId": pivot_sheet_id,
-                        "startRowIndex": 2,
-                        "endRowIndex": 1000,
+                        "startRowIndex": 3,
+                        "endRowIndex": 500,
                         "startColumnIndex": hr_col,
                         "endColumnIndex": hr_col + 1,
                     },
@@ -807,14 +1024,15 @@ def ensure_gobooking_pivot_sheet(
                 }
             }
         )
-    for rev_col in (4, 6, 8):
+    # 營收欄 (C=2, E=4, G=6)
+    for rev_col in (2, 4, 6):
         reqs.append(
             {
                 "repeatCell": {
                     "range": {
                         "sheetId": pivot_sheet_id,
-                        "startRowIndex": 2,
-                        "endRowIndex": 1000,
+                        "startRowIndex": 3,
+                        "endRowIndex": 500,
                         "startColumnIndex": rev_col,
                         "endColumnIndex": rev_col + 1,
                     },
@@ -845,7 +1063,7 @@ def ensure_gobooking_pivot_sheet(
         )
 
     _gspread_call_with_retry(lambda: sh.batch_update({"requests": reqs}))
-    return f"已建立樞紐分頁「{pivot_name}」"
+    return f"已建立可切換日/週/月之樞紐分頁「{pivot_name}」"
 
 
 def main() -> None:
