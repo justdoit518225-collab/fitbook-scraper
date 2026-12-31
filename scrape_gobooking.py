@@ -4,11 +4,14 @@ goBooking（Pick Pick 等）球場預約時段記錄爬蟲。
 
 功能：
 - 呼叫 goBooking 公開 API `get_room_bookingtime?QRID=...` 取得目前與未來的已預約時段（無需登入）。
+- 呼叫 goBooking `holiday_list.json` 取得國定假日清單，精準判定「平日／假日」費率。
+- 依場地價目表（場地預約 / 季繳方案）自動計算每筆「預估金額」與「當日總進帳」。
 - 與 Google 試算表指定分頁（預設「PickPick訂場紀錄」）既有資料合併：
   - 新增的未來預約：狀態設為「已預約」，記錄首次記錄時間與最後確認時間。
   - 時間已過（結束時間 <= 現在）的既有預約：永久保留不刪除，狀態自動轉為「已結束」。
-  - 尚未開始（開始時間 > 現在）卻從 API 消失的既有預約：狀態轉為「已取消」。
+  - 尚未開始（開始時間 > 現在）卻從 API 消失的既有預約：狀態轉為「已取消」（預估金額歸 0）。
   - 進行中（開始時間 <= 現在 < 結束時間）：維持「已預約」，避免誤判取消。
+- 排序：時間近的擺最上面（日期由早到晚、開始時間由早到晚）。
 - 僅在有新增或狀態/項目異動時才寫入試算表，節省 API 配額。
 - 可獨立執行（`python scrape_gobooking.py`），亦可由 `scrape_fitbook.py` 自動呼叫。
 """
@@ -17,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -28,15 +30,39 @@ GOBOOKING_COLUMNS = [
     "場地",
     "日期",
     "星期",
+    "平假日",
     "開始時間",
     "結束時間",
     "時數",
     "預約項目",
+    "預估金額",
+    "當日總進帳",
     "狀態",
     "首次記錄時間",
     "最後確認時間",
 ]
 WEEKDAY_ZH = ["一", "二", "三", "四", "五", "六", "日"]
+
+# 價目表（單位：元 / 小時），每條為 (起始分鐘, 結束分鐘, 每小時費率)
+# 場地預約（國定假日以假日費率計價）
+RATES_STANDARD_WEEKDAY = [
+    (0, 8 * 60, 500),       # 00:00 - 02:00 / 06:00 - 08:00: $500/hr
+    (8 * 60, 18 * 60, 880), # 08:00 - 18:00: $880/hr
+    (18 * 60, 24 * 60, 1190),  # 18:00 - 24:00: $1,190/hr
+]
+RATES_STANDARD_HOLIDAY = [
+    (0, 6 * 60, 880),        # 00:00 - 06:00: $880/hr
+    (6 * 60, 8 * 60, 700),   # 06:00 - 08:00: $700/hr
+    (8 * 60, 24 * 60, 1190), # 08:00 - 24:00: $1,190/hr
+]
+# 季繳方案-限工作人員操作
+RATES_SEASON_WEEKDAY = [
+    (0, 18 * 60, 880),       # 06:00 - 18:00: $880/hr
+    (18 * 60, 24 * 60, 1190),  # 18:00 - 24:00: $1,190/hr
+]
+RATES_SEASON_HOLIDAY = [
+    (0, 24 * 60, 1190),      # 06:00 - 24:00: $1,190/hr
+]
 
 
 def _tz_from_cfg(cfg: dict[str, Any]) -> ZoneInfo:
@@ -75,6 +101,16 @@ def _norm_time(time_str: str, *, is_end: bool = False) -> str:
     return s
 
 
+def _hm_to_minutes(t: str) -> int | None:
+    parts = t.split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[0]) * 60 + int(parts[1])
+    except ValueError:
+        return None
+
+
 def _parse_slot_datetimes(
     date_str: str, start_str: str, end_str: str, tz: ZoneInfo
 ) -> tuple[datetime | None, datetime | None, str, float | None]:
@@ -86,16 +122,6 @@ def _parse_slot_datetimes(
         return None, None, "", None
 
     weekday = WEEKDAY_ZH[base_date.weekday()]
-
-    def _hm_to_minutes(t: str) -> int | None:
-        parts = t.split(":")
-        if len(parts) < 2:
-            return None
-        try:
-            return int(parts[0]) * 60 + int(parts[1])
-        except ValueError:
-            return None
-
     sm = _hm_to_minutes(start_str)
     em = _hm_to_minutes(end_str)
     if sm is None or em is None:
@@ -116,6 +142,99 @@ def _format_hours(hours: float | None) -> str | int | float:
     if float(hours).is_integer():
         return int(hours)
     return hours
+
+
+def fetch_gobooking_holidays(
+    owner: str,
+    *,
+    session: requests.Session | None = None,
+    timeout: int = 15,
+) -> set[str]:
+    """取得 goBooking 國定假日清單（YYYY/MM/DD）。"""
+    owner = owner.strip().strip("/")
+    url = f"https://gobooking.tw/{owner}/holiday_list.json"
+    headers = {"User-Agent": "Mozilla/5.0"}
+    sess = session or requests.Session()
+    try:
+        resp = sess.get(url, headers=headers, timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, list):
+            return set()
+        return {
+            _norm_date(item.get("date", ""))
+            for item in data
+            if isinstance(item, dict) and item.get("date")
+        }
+    except Exception:
+        return set()
+
+
+def _is_holiday(date_str: str, holidays: set[str]) -> bool:
+    d_norm = _norm_date(date_str)
+    if d_norm in holidays:
+        return True
+    try:
+        dt = datetime.strptime(d_norm, "%Y/%m/%d")
+        return dt.weekday() >= 5  # 週六(5)、週日(6)
+    except ValueError:
+        return False
+
+
+def calculate_slot_price(
+    date_str: str,
+    start_str: str,
+    end_str: str,
+    booking_name: str,
+    status: str,
+    holidays: set[str],
+) -> tuple[str, int]:
+    """回傳 (平假日標籤, 預估金額)。若狀態為已取消則金額為 0。"""
+    is_hol = _is_holiday(date_str, holidays)
+    day_type = "假日" if is_hol else "平日"
+    if status == "已取消":
+        return day_type, 0
+
+    sm = _hm_to_minutes(start_str)
+    em = _hm_to_minutes(end_str)
+    if sm is None or em is None:
+        return day_type, 0
+    if em <= sm:
+        em += 24 * 60
+
+    is_season = "季繳" in (booking_name or "")
+
+    def _rates_for(hol: bool) -> list[tuple[int, int, int]]:
+        if is_season:
+            return RATES_SEASON_HOLIDAY if hol else RATES_SEASON_WEEKDAY
+        return RATES_STANDARD_HOLIDAY if hol else RATES_STANDARD_WEEKDAY
+
+    # 若跨午夜，後半段依隔天的平假日計價
+    next_date_str = date_str
+    try:
+        next_date_str = (
+            datetime.strptime(_norm_date(date_str), "%Y/%m/%d") + timedelta(days=1)
+        ).strftime("%Y/%m/%d")
+    except ValueError:
+        pass
+    is_next_hol = _is_holiday(next_date_str, holidays)
+
+    total = 0.0
+    # 拆成當天 [sm, min(em, 1440)) 與隔天 [0, em - 1440)
+    segments: list[tuple[int, int, bool]] = []
+    if sm < 24 * 60:
+        segments.append((sm, min(em, 24 * 60), is_hol))
+    if em > 24 * 60:
+        segments.append((0, em - 24 * 60, is_next_hol))
+
+    for seg_s, seg_e, seg_hol in segments:
+        for r_start, r_end, rate in _rates_for(seg_hol):
+            overlap_s = max(seg_s, r_start)
+            overlap_e = min(seg_e, r_end)
+            if overlap_e > overlap_s:
+                total += (overlap_e - overlap_s) / 60.0 * rate
+
+    return day_type, int(round(total))
 
 
 def fetch_gobooking_room(
@@ -147,10 +266,11 @@ def fetch_gobooking_room(
 
 
 def _format_gobooking_sheet(sh: Any, ws: Any, num_rows: int) -> None:
-    """套用與其他分頁一致的標題樣式、凍結首列與欄寬。"""
+    """套用與其他分頁一致的標題樣式、凍結首列、金額格式與欄寬。"""
     sheet_id = ws.id
     num_cols = len(GOBOOKING_COLUMNS)
-    widths = [170, 105, 55, 85, 85, 65, 280, 85, 160, 160]
+    # 場地, 日期, 星期, 平假日, 開始時間, 結束時間, 時數, 預約項目, 預估金額, 當日總進帳, 狀態, 首次記錄時間, 最後確認時間
+    widths = [165, 100, 50, 65, 80, 80, 55, 260, 95, 110, 80, 155, 155]
     reqs: list[dict[str, Any]] = [
         {
             "updateSheetProperties": {
@@ -217,6 +337,54 @@ def _format_gobooking_sheet(sh: Any, ws: Any, num_rows: int) -> None:
                 }
             }
         )
+        # 預估金額(col 8) 與 當日總進帳(col 9) 貨幣格式
+        reqs.append(
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": 1,
+                        "endRowIndex": num_rows,
+                        "startColumnIndex": 8,
+                        "endColumnIndex": 10,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "numberFormat": {
+                                "type": "CURRENCY",
+                                "pattern": "$#,##0",
+                            },
+                            "horizontalAlignment": "RIGHT",
+                        }
+                    },
+                    "fields": "userEnteredFormat(numberFormat,horizontalAlignment)",
+                }
+            }
+        )
+        # 當日總進帳(col 9) 加粗方便閱讀
+        reqs.append(
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": 1,
+                        "endRowIndex": num_rows,
+                        "startColumnIndex": 9,
+                        "endColumnIndex": 10,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "textFormat": {
+                                "fontFamily": "Microsoft JhengHei",
+                                "fontSize": 10,
+                                "bold": True,
+                            },
+                        }
+                    },
+                    "fields": "userEnteredFormat.textFormat",
+                }
+            }
+        )
     for idx, px in enumerate(widths):
         reqs.append(
             {
@@ -262,6 +430,10 @@ def sync_gobooking_to_sheet(
         now_local = datetime.now(tz)
     now_str = now_local.strftime("%Y-%m-%d %H:%M:%S")
 
+    # 載入國定假日清單
+    first_owner = str(rooms[0].get("owner") or "pickpick").strip()
+    holidays = fetch_gobooking_holidays(first_owner, session=http_session)
+
     sheet_name = (cfg.get("gobooking_sheet_name") or GOBOOKING_SHEET_DEFAULT).strip()
     ws = _ensure_worksheet(sh, sheet_name, rows=2000, cols=len(GOBOOKING_COLUMNS))
     existing_values = _gspread_call_with_retry(lambda: ws.get_all_values())
@@ -269,6 +441,10 @@ def sync_gobooking_to_sheet(
     records: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     is_new_sheet = not existing_values or not any(
         str(c).strip() for c in existing_values[0]
+    )
+    schema_changed = (
+        not is_new_sheet
+        and existing_values[0][: len(GOBOOKING_COLUMNS)] != GOBOOKING_COLUMNS
     )
 
     if not is_new_sheet and len(existing_values) >= 2:
@@ -284,16 +460,23 @@ def sync_gobooking_to_sheet(
             if not label or not d_norm or not s_norm:
                 continue
             _, _, wk, hrs = _parse_slot_datetimes(d_norm, s_norm, e_norm, tz)
+            bname = str(rec.get("預約項目", "")).strip()
+            status = str(rec.get("狀態", "")).strip() or "已預約"
+            day_type, price = calculate_slot_price(
+                d_norm, s_norm, e_norm, bname, status, holidays
+            )
             key = (label, d_norm, s_norm, e_norm)
             records[key] = {
                 "場地": label,
                 "日期": d_norm,
                 "星期": str(rec.get("星期", "")).strip() or wk,
+                "平假日": day_type,
                 "開始時間": s_norm,
                 "結束時間": e_norm,
                 "時數": rec.get("時數", "") if str(rec.get("時數", "")).strip() else _format_hours(hrs),
-                "預約項目": str(rec.get("預約項目", "")).strip(),
-                "狀態": str(rec.get("狀態", "")).strip() or "已預約",
+                "預約項目": bname,
+                "預估金額": price,
+                "狀態": status,
                 "首次記錄時間": str(rec.get("首次記錄時間", "")).strip() or now_str,
                 "最後確認時間": str(rec.get("最後確認時間", "")).strip() or now_str,
             }
@@ -302,7 +485,7 @@ def sync_gobooking_to_sheet(
     updated_n = 0
     finished_n = 0
     cancelled_n = 0
-    changed = is_new_sheet or force_write
+    changed = is_new_sheet or schema_changed or force_write
     live_keys_all: set[tuple[str, str, str, str]] = set()
     fetched_labels: set[str] = set()
 
@@ -325,6 +508,9 @@ def sync_gobooking_to_sheet(
                 continue
 
             _, _, wk, hrs = _parse_slot_datetimes(d_norm, s_norm, e_norm, tz)
+            day_type, price = calculate_slot_price(
+                d_norm, s_norm, e_norm, name, "已預約", holidays
+            )
             key = (label, d_norm, s_norm, e_norm)
             live_keys_all.add(key)
 
@@ -333,10 +519,12 @@ def sync_gobooking_to_sheet(
                     "場地": label,
                     "日期": d_norm,
                     "星期": wk,
+                    "平假日": day_type,
                     "開始時間": s_norm,
                     "結束時間": e_norm,
                     "時數": _format_hours(hrs),
                     "預約項目": name,
+                    "預估金額": price,
                     "狀態": "已預約",
                     "首次記錄時間": now_str,
                     "最後確認時間": now_str,
@@ -348,6 +536,8 @@ def sync_gobooking_to_sheet(
                 if rec["預約項目"] != name or rec["狀態"] != "已預約":
                     rec["預約項目"] = name
                     rec["狀態"] = "已預約"
+                    rec["平假日"] = day_type
+                    rec["預估金額"] = price
                     rec["最後確認時間"] = now_str
                     updated_n += 1
                     changed = True
@@ -372,6 +562,7 @@ def sync_gobooking_to_sheet(
             continue
         elif start_dt is not None and start_dt > now_local:
             rec["狀態"] = "已取消"
+            rec["預估金額"] = 0
             rec["最後確認時間"] = now_str
             cancelled_n += 1
             changed = True
@@ -384,19 +575,36 @@ def sync_gobooking_to_sheet(
         if key in records:
             records[key]["最後確認時間"] = now_str
 
-    # 排序：日期由新到舊、開始時間由晚到早、場地名稱排序
+    # 排序：時間近的擺最上面（日期由早到晚、開始時間由早到晚、場地名稱排序）
     sorted_recs = sorted(
         records.values(),
         key=lambda r: (r["日期"], r["開始時間"], r["場地"]),
-        reverse=True,
     )
 
     out_rows: list[list[Any]] = [list(GOBOOKING_COLUMNS)]
-    for r in sorted_recs:
-        out_rows.append([r.get(col, "") for col in GOBOOKING_COLUMNS])
+    for idx, r in enumerate(sorted_recs, start=2):
+        # 當日總進帳：在每個日期的第一列以 SUMIFS 動態加總該日預估金額（已取消之金額為 0）
+        daily_formula = f'=IF(B{idx}=B{idx - 1},"",SUMIFS($I$2:$I,$B$2:$B,B{idx}))'
+        out_rows.append(
+            [
+                r.get("場地", ""),
+                r.get("日期", ""),
+                r.get("星期", ""),
+                r.get("平假日", ""),
+                r.get("開始時間", ""),
+                r.get("結束時間", ""),
+                r.get("時數", ""),
+                r.get("預約項目", ""),
+                r.get("預估金額", 0),
+                daily_formula,
+                r.get("狀態", ""),
+                r.get("首次記錄時間", ""),
+                r.get("最後確認時間", ""),
+            ]
+        )
 
     needed_rows = max(len(out_rows) + 20, 200)
-    if ws.row_count < needed_rows:
+    if ws.row_count < needed_rows or ws.col_count < len(GOBOOKING_COLUMNS):
         _gspread_call_with_retry(
             lambda: ws.resize(rows=needed_rows, cols=len(GOBOOKING_COLUMNS))
         )
@@ -421,7 +629,7 @@ def sync_gobooking_to_sheet(
         parts.append(f"已結束 {finished_n}")
     if cancelled_n:
         parts.append(f"已取消 {cancelled_n}")
-    detail = "、".join(parts) if parts else "強制同步"
+    detail = "、".join(parts) if parts else "格式/欄位更新"
     return f"goBooking 寫入「{sheet_name}」（{detail}，總計 {len(sorted_recs)} 筆）"
 
 
