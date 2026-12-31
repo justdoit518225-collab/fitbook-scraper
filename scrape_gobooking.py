@@ -379,6 +379,30 @@ def _format_gobooking_sheet(sh: Any, ws: Any, num_rows: int) -> None:
                 }
             }
         )
+        # 時數(col 8 / I) 數字格式（避免殘留舊欄位的貨幣格式）
+        reqs.append(
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": 1,
+                        "endRowIndex": num_rows,
+                        "startColumnIndex": 8,
+                        "endColumnIndex": 9,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "numberFormat": {
+                                "type": "NUMBER",
+                                "pattern": "0.0",
+                            },
+                            "horizontalAlignment": "RIGHT",
+                        }
+                    },
+                    "fields": "userEnteredFormat(numberFormat,horizontalAlignment)",
+                }
+            }
+        )
         # 預估金額(col 10 / K) 與 當日總進帳(col 11 / L) 貨幣格式
         reqs.append(
             {
@@ -515,7 +539,7 @@ def sync_gobooking_to_sheet(
                 "平假日": day_type,
                 "開始時間": s_norm,
                 "結束時間": e_norm,
-                "時數": rec.get("時數", "") if str(rec.get("時數", "")).strip() else _format_hours(hrs),
+                "時數": _format_hours(hrs),
                 "預約項目": bname,
                 "預估金額": price,
                 "狀態": status,
